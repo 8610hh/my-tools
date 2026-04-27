@@ -1,0 +1,763 @@
+import { useState, useRef, useCallback } from "react";
+
+// ========== エラーコード定義 ==========
+const ERROR_CODES = {
+  10: { name: "ERRCODE_JHEAP", desc: "J-heap allocation failed" },
+  11: { name: "ERRCODE_KHEAP", desc: "K-heap allocation failed" },
+  12: { name: "ERRCODE_PARAM_RANGE", desc: "audio function parametrization failed - parameter(s) out of range" },
+  13: { name: "ERRCODE_INS_INVALID_TAG", desc: "audio function insertion failed - invalid tag" },
+  14: { name: "ERRCODE_PARAM_INVALID", desc: "audio function parametrization failed - invalid tag" },
+  15: { name: "ERRCODE_TAG_MISMATCH", desc: "audio function parametrization failed - tag mismatch at specified position" },
+  16: { name: "ERRCODE_INVALID_CMD", desc: "invalid command (ID_DWRITEDSP) - ignored" },
+  17: { name: "ERRCODE_INVALID_ID", desc: "invalid CAN bus ID - ignored" },
+  18: { name: "ERRCODE_DSETROUTING", desc: "routing command format error" },
+  19: { name: "ERRCODE_DSETROUTING_RA", desc: "routing command address out of range (>4096)" },
+  20: { name: "ERRCODE_POSITION", desc: "specified audio function position exceeds number of functions" },
+  21: { name: "ERRCODE_MAX_POSITION", desc: "audio function insertion failed - maximum number of function reached" },
+  22: { name: "ERRCODE_CSLOTSETOPTION", desc: "invalid slot option parameter" },
+  23: { name: "ERRCODE_CDSPLED", desc: "LED command format error" },
+  24: { name: "ERRCODE_DWRITEDSP", desc: "write DSP command format error" },
+  25: { name: "ERRCODE_DHOSTVERSION", desc: "host version command format error" },
+  26: { name: "ERRCODE_CRESET", desc: "DSP reset command format error" },
+  27: { name: "ERRCODE_DUPDATE", desc: "DSP update command format error" },
+  28: { name: "ERRCODE_DINSERTDEV", desc: "audio function insert command format error" },
+  29: { name: "ERRCODE_INS_RANGE", desc: "audio function insert failed - parameter(s) out of range" },
+  30: { name: "ERRCODE_DCLEARDSP", desc: "DSP function clear command format error" },
+  31: { name: "ERRCODE_DUPDATE_CRC", desc: "update CRC failed" },
+  32: { name: "ERRCODE_DUPDATE_ERASE", desc: "update flash memory erase error" },
+  33: { name: "ERRCODE_DUPDATE_BURN", desc: "update flash memory programming error" },
+  34: { name: "ERRCODE_NO_PARAMETERF", desc: "audio function parametrization failed - function has no parameterizer routine" },
+  35: { name: "ERRCODE_COUPLING", desc: "audio function insertion failed - coupling function tag mismatch" },
+  36: { name: "ERRCODE_INTERRUPT_CCNT", desc: "audio interrupt time exceeds sampling period (max)" },
+  37: { name: "ERRCODE_SW_EXCEPT", desc: "DSP software exception (floating point error) - NaN" },
+  38: { name: "ERRCODE_SUMMAT_LR_MISI", desc: "audio sum right input gain parameter does not correspond to left parameter" },
+  39: { name: "ERRCODE_CSYSVERSION", desc: "system version write / format error" },
+  40: { name: "ERRCODE_CTYPECODE", desc: "card type write / format error" },
+  41: { name: "ERRCODE_AUDIO_DMA", desc: "tx audio link dma error" },
+  42: { name: "ERRCODE_METER", desc: "level meter config format error" },
+  43: { name: "ERRCODE_IMATMETER", desc: "imat level meter config format error" },
+  44: { name: "ERRCODE_METER_TAG_MISM", desc: "level meter auto readback tag error" },
+  45: { name: "ERRCODE_IMATMETER_TAG", desc: "input matrix level meter auto readback tag error" },
+  46: { name: "ERRCODE_DWRITEDSP1", desc: "audio function parametrization failed - missing/invalid extra parameter" },
+  47: { name: "ERRCODE_FS", desc: "audio sampling frequency error" },
+  48: { name: "ERRCODE_SDHEAP", desc: "SDRAM-heap allocation failed" },
+  49: { name: "ERRCODE_FIFO_OVFL", desc: "CAN bus RX FIFO overflow" },
+  50: { name: "ERRCODE_RAMP_FULL", desc: "single precision ramping utilised, audio parameters may be set without ramping" },
+  51: { name: "ERRCODE_RAMP_EXTD_FULL", desc: "extended precision ramping utilised, audio parameters may be set without ramping" },
+  52: { name: "RX_FIFO_ERROR", desc: "no params received since 16sec" },
+  54: { name: "LINK_DMA", desc: "DMA Error" },
+  55: { name: "ERRCODE_DELAY_DMA", desc: "Delay DMA Error" },
+  56: { name: "ERRCODE_NMAX_DELAY", desc: "Delay数 > 48 (per DSP)" },
+  57: { name: "ERRCODE_NMAX_EBU_METE", desc: "R128 Meter数 > 5 (per DSP)" },
+  256: { name: "ETH_CRC_ERROR", desc: "CRC Error (with Port)" },
+  257: { name: "ETH_Link_Status_Change", desc: "Link Status Changed" },
+  258: { name: "ETH_LOOP_DETECTED", desc: "Loop detected" },
+  259: { name: "ETH_QUEUE_FULL", desc: "Module queue full" },
+  260: { name: "ETH_OVERFLOW", desc: "ETHG Overflow" },
+  261: { name: "ETH_PACKETNR_MISMATCH", desc: "wrong packet number received" },
+  262: { name: "Reset_Gigabit", desc: "Reset Gigabit ETH phyChip" },
+  265: { name: "IMXIO_Input_Gain", desc: "Input Gain mismatch" },
+  266: { name: "IMXIO_Output_Gain", desc: "Output Gain mismatch" },
+  267: { name: "Protected_RAM", desc: "Write attempt on protected Xilinx RAM" }
+};
+
+const SEV_COLOR = { ERROR: "#e24b4a", FAILED: "#e24b4a", WARNING: "#ef9f27" };
+const SEV_BG    = { ERROR: "#fcebeb", FAILED: "#fcebeb", WARNING: "#faeeda" };
+
+// ========== 正規表現パーサー ==========
+function parseCore(lines) {
+  var reTime = /\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}\s+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/;
+  var reNode = /TCP\s+([\w-]+)/;
+  var reError = /\[ERROR\]/;
+  var reFailed = /\[FAILED\]/;
+  var reReconnect = /Reconnect failed/;
+  var reSetLogic = /SetLogic:\s+(.+?)\s+\(Index \d+\)\s+set to\s+(\d)/;
+  var reCode = /Code\s+(\d+)/gi;
+  var reIp = /TCP\s+(\d+\.\d+\.\d+\.\d+)/;
+
+  var errors = [];
+  var connectionsMap = {};
+  var setlogic = [];
+  var codeMap = {};
+  var first = "", last = "";
+
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i];
+    var tm = l.match(reTime);
+    var t = tm ? tm[1] : "";
+    if (t) { if (!first) first = t.slice(0,8); last = t.slice(0,8); }
+
+    var nm = l.match(reNode);
+    var node = nm && !/^\d+\.\d+\.\d+\.\d+$/.test(nm[1]) ? nm[1] : "";
+    var ipm = l.match(reIp);
+    var ip = ipm ? ipm[1] : "";
+
+    // ERROR / FAILED / Reconnect
+    if (reError.test(l)) {
+      var msg = l.replace(/.*\[ERROR\]\s*/, "").trim();
+      errors.push({ time: t.slice(0,12), node: node, ip: ip, message: msg, severity: "ERROR" });
+    } else if (reFailed.test(l)) {
+      var msg2 = l.replace(/.*\[FAILED\]\s*/, "").trim();
+      errors.push({ time: t.slice(0,12), node: node, ip: ip, message: msg2, severity: "FAILED" });
+    }
+
+    // Reconnect not reachable → OFFLINE
+    if (reReconnect.test(l) && ip) {
+      if (!connectionsMap[ip] || connectionsMap[ip].status !== "OFFLINE")
+        connectionsMap[ip] = { node: node || ip, ip: ip, status: "OFFLINE" };
+    }
+
+    // 通信成功ノード → ONLINE候補
+    if (node && !connectionsMap[node]) {
+      if (l.includes("SRV RCV") || l.includes("SRV SNT")) {
+        if (!l.includes("[ERROR]") && !l.includes("[FAILED]"))
+          connectionsMap[node] = { node: node, ip: "", status: "ONLINE" };
+      }
+    }
+
+    // SetLogic
+    var slm = l.match(reSetLogic);
+    if (slm) setlogic.push({ time: t.slice(0,12), node: node, channel: slm[1], value: slm[2] });
+
+    // エラーコード
+    var cm;
+    while ((cm = reCode.exec(l)) !== null) {
+      var c = parseInt(cm[1]);
+      if (ERROR_CODES[c]) {
+        if (!codeMap[c]) codeMap[c] = { count: 0, lines: [] };
+        codeMap[c].count++;
+        if (codeMap[c].lines.length < 50) codeMap[c].lines.push({ time: t.slice(0,12), line: l.slice(0, 120) });
+      }
+    }
+  }
+
+  // OFFLINEのIPと一致するONLINEノードをOFFLINEに
+  var offlineIps = Object.values(connectionsMap).filter(function(c) { return c.status === "OFFLINE"; }).map(function(c) { return c.ip; });
+  Object.keys(connectionsMap).forEach(function(k) {
+    if (offlineIps.indexOf(connectionsMap[k].ip) >= 0 && connectionsMap[k].ip)
+      connectionsMap[k].status = "OFFLINE";
+  });
+
+  return {
+    errors: errors,
+    connections: Object.values(connectionsMap),
+    setlogic: setlogic,
+    codeMap: codeMap,
+    timeRange: { first: first, last: last }
+  };
+}
+
+function parseSyslog(lines) {
+  var reTime = /\w{3}\s+\d{1,2}\s+(\d{2}:\d{2}:\d{2})/;
+  var reSev = /\t(err|error|warn|crit|emerg|alert)\t/i;
+  var reSetLogic = /SetLogic:\s+(.+?)\s+\(Index \d+\)\s+set to\s+(\d)/;
+  var reCode = /Code\s+(\d+)/gi;
+
+  var errors = [];
+  var hostsMap = {};
+  var setlogic = [];
+  var codeMap = {};
+  var first = "", last = "";
+
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i];
+    var parts = l.split("\t");
+    var ip   = parts[0] ? parts[0].trim() : "";
+    var host = parts[2] ? parts[2].trim() : "";
+    var sev  = parts[4] ? parts[4].trim() : "";
+    var msg  = parts[6] ? parts[6].trim() : "";
+    var tm = l.match(reTime);
+    var t = tm ? tm[1] : "";
+    if (t) { if (!first) first = t; last = t; }
+
+    // ホスト登録
+    if (host && !hostsMap[host])
+      hostsMap[host] = { host: host, ip: ip, status: "ONLINE" };
+
+    // エラー severity
+    if (reSev.test(l))
+      errors.push({ time: t, host: host, ip: ip, message: msg, severity: sev.toUpperCase() });
+
+    // SetLogic
+    var slm = l.match(reSetLogic);
+    if (slm) setlogic.push({ time: t, host: host, channel: slm[1], value: slm[2] });
+
+    // エラーコード
+    var cm;
+    while ((cm = reCode.exec(l)) !== null) {
+      var c = parseInt(cm[1]);
+      if (ERROR_CODES[c]) {
+        if (!codeMap[c]) codeMap[c] = { count: 0, lines: [] };
+        codeMap[c].count++;
+        if (codeMap[c].lines.length < 50) codeMap[c].lines.push({ time: t, line: l.slice(0, 120) });
+      }
+    }
+  }
+
+  return {
+    errors: errors,
+    connections: Object.values(hostsMap),
+    setlogic: setlogic,
+    codeMap: codeMap,
+    timeRange: { first: first, last: last }
+  };
+}
+
+// ========== Claude API（サマリーのみ） ==========
+function buildSummaryPrompt(parsed, mode, totalLines) {
+  var errCount = parsed.errors.length;
+  var codeKeys = Object.keys(parsed.codeMap);
+  var offlineNodes = parsed.connections.filter(function(c) { return c.status === "OFFLINE"; });
+  var lines = [
+    "以下はDHD Core" + (mode === "syslog" ? " Syslog" : "") + "ログ（" + totalLines + "行）の解析結果です。日本語で簡潔なサマリーを作成してください。",
+    "",
+    "【エラー/失敗】" + errCount + "件",
+    "【到達不能ノード】" + offlineNodes.map(function(c) { return (c.node || c.host) + (c.ip ? "(" + c.ip + ")" : ""); }).join(", "),
+    "【検出エラーコード】" + codeKeys.map(function(c) { return "Code " + c + "(" + parsed.codeMap[c].count + "件)"; }).join(", "),
+    "【SetLogic変更】" + parsed.setlogic.length + "件",
+    "【時刻範囲】" + parsed.timeRange.first + " 〜 " + parsed.timeRange.last,
+    "",
+    "問題点と推奨される対応を含めて3〜5文でまとめてください。"
+  ];
+  return lines.join("\n");
+}
+
+async function fetchSummary(prompt) {
+  var res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1024,
+      messages: [{ role: "user", content: prompt }]
+    })
+  });
+  if (!res.ok) throw new Error("API " + res.status);
+  var data = await res.json();
+  return data.content.map(function(b) { return b.text || ""; }).join("");
+}
+
+// ========== ユーティリティ ==========
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+function detectFormat(lines) {
+  var re = /^\d+\.\d+\.\d+\.\d+\t/;
+  var count = 0;
+  for (var i = 0; i < Math.min(lines.length, 20); i++) {
+    if (re.test(lines[i])) count++;
+  }
+  return count >= 3 ? "syslog" : "core";
+}
+
+function extractNodesCore(lines) {
+  var re = /TCP\s+([\w-]+)/g;
+  var seen = new Set();
+  for (var i = 0; i < lines.length; i++) {
+    var m;
+    while ((m = re.exec(lines[i])) !== null) {
+      if (!/^\d+\.\d+\.\d+\.\d+$/.test(m[1])) seen.add(m[1]);
+    }
+  }
+  return Array.from(seen).sort();
+}
+
+function extractHostsSyslog(lines) {
+  var seen = new Set();
+  for (var i = 0; i < lines.length; i++) {
+    var parts = lines[i].split("\t");
+    if (parts.length >= 3) seen.add(parts[2].trim());
+  }
+  return Array.from(seen).sort();
+}
+
+function extractTimeCore(lines) {
+  var re = /\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}\s+(\d{2}:\d{2}:\d{2})/;
+  var first = "", last = "";
+  for (var i = 0; i < lines.length; i++) {
+    var m = lines[i].match(re);
+    if (m) { if (!first) first = m[1]; last = m[1]; }
+  }
+  return { first: first, last: last };
+}
+
+function extractTimeSyslog(lines) {
+  var re = /\w{3}\s+\d{1,2}\s+(\d{2}:\d{2}:\d{2})/;
+  var first = "", last = "";
+  for (var i = 0; i < lines.length; i++) {
+    var m = lines[i].match(re);
+    if (m) { if (!first) first = m[1]; last = m[1]; }
+  }
+  return { first: first, last: last };
+}
+
+function applyFilters(lines, mode, useTimeRange, timeFrom, timeTo, useNodeFilter, availableNodes, selectedNodes, useFilter, filterKw) {
+  var targets = lines.slice();
+  var timeRe = mode === "syslog"
+    ? /\w{3}\s+\d{1,2}\s+(\d{2}:\d{2}:\d{2})/
+    : /\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}\s+(\d{2}:\d{2}:\d{2})/;
+
+  if (useTimeRange && timeFrom && timeTo) {
+    targets = targets.filter(function(l) {
+      var m = l.match(timeRe); return m && m[1] >= timeFrom && m[1] <= timeTo;
+    });
+  }
+  if (useNodeFilter) {
+    var sel = availableNodes.filter(function(n) { return selectedNodes[n]; });
+    if (sel.length > 0) {
+      var nr = new RegExp(sel.map(escapeRe).join("|"), "i");
+      targets = targets.filter(function(l) { return nr.test(l); });
+    }
+  }
+  if (useFilter && filterKw.trim()) {
+    var kws = filterKw.split(",").map(function(k) { return k.trim(); }).filter(Boolean);
+    if (kws.length > 0) {
+      var kr = new RegExp(kws.map(escapeRe).join("|"), "i");
+      targets = targets.filter(function(l) { return kr.test(l); });
+    }
+  }
+  return targets;
+}
+
+// ========== コンポーネント ==========
+function Badge({ label, color, bg }) {
+  return (
+    <span style={{ fontSize: 11, fontWeight: 500, padding: "2px 8px", borderRadius: 4,
+      background: bg || "#f1efe8", color: color || "#5f5e5a", display: "inline-block", whiteSpace: "nowrap" }}>
+      {label}
+    </span>
+  );
+}
+
+function Metric({ val, label, color }) {
+  return (
+    <div style={{ background: "var(--color-background-secondary)", borderRadius: 8, padding: "12px 16px", flex: 1, minWidth: 0 }}>
+      <div style={{ fontSize: 24, fontWeight: 500, color: color || "var(--color-text-primary)" }}>{val}</div>
+      <div style={{ fontSize: 12, color: "var(--color-text-secondary)", marginTop: 2 }}>{label}</div>
+    </div>
+  );
+}
+
+function CodeCard({ code, info, data }) {
+  var s = useState(false);
+  var isOpen = s[0], setOpen = s[1];
+  return (
+    <div style={{ borderBottom: "0.5px solid var(--color-border-tertiary)" }}>
+      <div onClick={function() { setOpen(function(p) { return !p; }); }}
+        style={{ display: "flex", gap: 10, padding: "8px 0", alignItems: "center", cursor: "pointer", userSelect: "none" }}>
+        <Badge label={"Code " + code} color="var(--color-text-warning)" bg="var(--color-background-warning)" />
+        <div style={{ flex: 1 }}>
+          <div style={{ fontSize: 13, fontWeight: 500 }}>{info.name}</div>
+          <div style={{ fontSize: 12, color: "var(--color-text-secondary)", marginTop: 2 }}>{info.desc}</div>
+        </div>
+        <span style={{ fontSize: 11, padding: "1px 8px", borderRadius: 4, background: "var(--color-background-secondary)", color: "var(--color-text-secondary)", whiteSpace: "nowrap" }}>
+          {data.count + " 件"}
+        </span>
+        <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>{isOpen ? "▲" : "▼"}</span>
+      </div>
+      {isOpen && (
+        <div style={{ marginBottom: 8, background: "var(--color-background-secondary)", borderRadius: 6, padding: "8px 10px", maxHeight: 240, overflowY: "auto" }}>
+          {data.lines.map(function(item, i) {
+            return (
+              <div key={i} style={{ display: "flex", gap: 10, padding: "4px 0", borderBottom: "0.5px solid var(--color-border-tertiary)", fontSize: 12 }}>
+                <span style={{ fontFamily: "var(--font-mono)", color: "var(--color-text-secondary)", minWidth: 72, flexShrink: 0 }}>{item.time}</span>
+                <span style={{ color: "var(--color-text-primary)", wordBreak: "break-all" }}>{item.line}</span>
+              </div>
+            );
+          })}
+          {data.count > 50 && (
+            <div style={{ fontSize: 11, color: "var(--color-text-secondary)", marginTop: 6, textAlign: "center" }}>
+              {"上位50件を表示 / 合計 " + data.count + " 件"}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ========== メインアプリ ==========
+export default function App() {
+  var s = function(v) { return useState(v); };
+  var modeS = s("core");         var mode = modeS[0],         setMode = modeS[1];
+  var fileS = s(null);           var file = fileS[0],          setFile = fileS[1];
+  var linesS = s([]);            var lines = linesS[0],        setLines = linesS[1];
+  var ltrS = s({from:"",to:""}); var logTimeRange = ltrS[0],   setLogTimeRange = ltrS[1];
+  var filterKwS = s("");         var filterKw = filterKwS[0],  setFilterKw = filterKwS[1];
+  var useFilterS = s(false);     var useFilter = useFilterS[0],setUseFilter = useFilterS[1];
+  var utrS = s(false);           var useTimeRange = utrS[0],   setUseTimeRange = utrS[1];
+  var tfS = s("");               var timeFrom = tfS[0],        setTimeFrom = tfS[1];
+  var ttS = s("");               var timeTo = ttS[0],          setTimeTo = ttS[1];
+  var anS = s([]);               var availableNodes = anS[0],  setAvailableNodes = anS[1];
+  var snS = s({});               var selectedNodes = snS[0],   setSelectedNodes = snS[1];
+  var unfS = s(false);           var useNodeFilter = unfS[0],  setUseNodeFilter = unfS[1];
+  var runningS = s(false);       var running = runningS[0],    setRunning = runningS[1];
+  var logS = s([]);              var log = logS[0],            setLog = logS[1];
+  var resultS = s(null);         var result = resultS[0],      setResult = resultS[1];
+  var summaryS = s("");          var summary = summaryS[0],    setSummary = summaryS[1];
+  var summaryLoadS = s(false);   var summaryLoading = summaryLoadS[0], setSummaryLoading = summaryLoadS[1];
+  var tabS = s("errors");        var tab = tabS[0],            setTab = tabS[1];
+  var errMsgS = s("");           var errorMsg = errMsgS[0],    setErrorMsg = errMsgS[1];
+  var fileRef = useRef();
+  var logEndRef = useRef();
+  var abortRef = useRef(false);
+
+  function addLog(msg) {
+    setLog(function(p) { return p.concat([msg]); });
+    setTimeout(function() { if (logEndRef.current) logEndRef.current.scrollIntoView({ behavior: "smooth" }); }, 50);
+  }
+
+  var onFile = useCallback(function(e) {
+    var f = e.target.files[0];
+    if (!f) return;
+    setFile(f); setResult(null); setLog([]); setErrorMsg(""); setSummary("");
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      var raw = ev.target.result.replace(/^\uFEFF/, "");
+      var all = raw.split(/\r?\n/).filter(function(l) { return l.trim().length > 0; });
+      setLines(all);
+      var detected = detectFormat(all);
+      setMode(detected);
+      var ts = detected === "syslog" ? extractTimeSyslog(all) : extractTimeCore(all);
+      setLogTimeRange({ from: ts.first, to: ts.last });
+      setTimeFrom(ts.first); setTimeTo(ts.last);
+      var nodes = detected === "syslog" ? extractHostsSyslog(all) : extractNodesCore(all);
+      setAvailableNodes(nodes);
+      var sel = {};
+      nodes.forEach(function(n) { sel[n] = true; });
+      setSelectedNodes(sel);
+      addLog("✓ 読み込み完了: " + all.length.toLocaleString() + " 行 (" + (f.size / 1024).toFixed(1) + " KB)");
+      addLog("✓ フォーマット: " + (detected === "syslog" ? "Syslogサーバー形式" : "DHD Core形式"));
+      if (ts.first) addLog("✓ 時刻範囲: " + ts.first + " 〜 " + ts.last);
+      if (nodes.length > 0) addLog("✓ " + (detected === "syslog" ? "ホスト" : "ノード") + "検出: " + nodes.join(", "));
+    };
+    reader.readAsText(f, "utf-8");
+  }, []);
+
+  var onDrop = useCallback(function(e) {
+    e.preventDefault();
+    var f = e.dataTransfer.files[0];
+    if (f) onFile({ target: { files: [f] } });
+  }, [onFile]);
+
+  function toggleNode(n) {
+    setSelectedNodes(function(prev) { var next = Object.assign({}, prev); next[n] = !next[n]; return next; });
+  }
+
+  function analyze() {
+    if (!lines.length) return;
+    abortRef.current = false;
+    setRunning(true); setLog([]); setResult(null); setErrorMsg(""); setSummary("");
+
+    addLog("⚡ 正規表現で解析中...");
+
+    // フィルタ適用
+    var targets = applyFilters(lines, mode, useTimeRange, timeFrom, timeTo, useNodeFilter, availableNodes, selectedNodes, useFilter, filterKw);
+    addLog("✓ 対象行数: " + targets.length.toLocaleString() + " 行");
+
+    // 正規表現で即時解析
+    var parsed = mode === "syslog" ? parseSyslog(targets) : parseCore(targets);
+    addLog("✓ 解析完了（エラー: " + parsed.errors.length + "件 / コード: " + Object.keys(parsed.codeMap).length + "種類）");
+
+    setResult(parsed);
+    setRunning(false);
+
+    // サマリーのみClaude APIへ
+    setSummaryLoading(true);
+    addLog("✓ Claude APIにサマリーを依頼中...");
+    var prompt = buildSummaryPrompt(parsed, mode, targets.length);
+    fetchSummary(prompt).then(function(text) {
+      setSummary(text);
+      setSummaryLoading(false);
+      addLog("✓ サマリー生成完了");
+    }).catch(function(e) {
+      setSummaryLoading(false);
+      addLog("⚠ サマリー生成エラー: " + e.message);
+    });
+  }
+
+  var isSyslog = mode === "syslog";
+  var nodeLabel = isSyslog ? "ホスト" : "ノード";
+  var canStart = lines.length > 0 && !running;
+  var TABS = [["errors","エラー"], ["connections", isSyslog ? "ホスト" : "接続"], ["setlogic","SetLogic"], ["summary","サマリー"]];
+
+  return (
+    <div style={{ padding: "1.25rem 1rem", fontFamily: "var(--font-sans)" }}>
+
+      {/* ヘッダー */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: "1rem" }}>
+        <h2 style={{ fontSize: 18, fontWeight: 500, margin: 0 }}>DHD Core ログ解析</h2>
+        {file && (
+          <span style={{ fontSize: 12, padding: "3px 10px", borderRadius: 20, fontWeight: 500,
+            background: isSyslog ? "var(--color-background-info)" : "var(--color-background-success)",
+            color: isSyslog ? "var(--color-text-info)" : "var(--color-text-success)" }}>
+            {isSyslog ? "Syslog形式" : "Core形式"}
+          </span>
+        )}
+        <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 10, background: "var(--color-background-info)", color: "var(--color-text-info)" }}>
+          ⚡ 高速モード
+        </span>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+          {["core","syslog"].map(function(m) {
+            return (
+              <button key={m} onClick={function() { setMode(m); }}
+                style={{ fontSize: 12, padding: "3px 10px", borderRadius: 6,
+                  border: "0.5px solid var(--color-border-secondary)",
+                  background: mode === m ? "var(--color-text-primary)" : "none",
+                  color: mode === m ? "var(--color-background-primary)" : "var(--color-text-secondary)",
+                  cursor: "pointer" }}>
+                {m === "core" ? "Core" : "Syslog"}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ファイルドロップ */}
+      <div onDrop={onDrop} onDragOver={function(e) { e.preventDefault(); }}
+        onClick={function() { fileRef.current.click(); }}
+        style={{ border: "1.5px dashed " + (file ? "var(--color-border-info)" : "var(--color-border-secondary)"),
+          borderRadius: 10, padding: "16px", textAlign: "center", cursor: "pointer",
+          background: file ? "var(--color-background-info)" : "var(--color-background-secondary)", marginBottom: 10 }}>
+        <div style={{ fontSize: 20, marginBottom: 4 }}>📂</div>
+        <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
+          {file
+            ? <><strong style={{ color: "var(--color-text-info)" }}>{file.name}</strong>{" — " + lines.length.toLocaleString() + " 行"}</>
+            : "ログファイルをドロップ、またはクリックして選択"}
+        </div>
+        <input ref={fileRef} type="file" accept=".txt,.log" onChange={onFile} style={{ display: "none" }} />
+        {lines.length > 0 && logTimeRange.from && (
+          <div style={{ marginTop: 6, fontSize: 12, color: "var(--color-text-secondary)" }}>
+            {"開始: "}<strong style={{ fontFamily: "var(--font-mono)" }}>{logTimeRange.from}</strong>
+            {"  終了: "}<strong style={{ fontFamily: "var(--font-mono)" }}>{logTimeRange.to}</strong>
+          </div>
+        )}
+      </div>
+
+      {/* ノード/ホスト選択 */}
+      {availableNodes.length > 0 && (
+        <div style={{ background: "var(--color-background-secondary)", borderRadius: 8, padding: "10px 12px", marginBottom: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+            <label style={{ fontSize: 12, fontWeight: 500, color: "var(--color-text-secondary)", display: "flex", alignItems: "center", gap: 6 }}>
+              <input type="checkbox" checked={useNodeFilter} onChange={function(e) { setUseNodeFilter(e.target.checked); }} />
+              {nodeLabel + "を選択して解析"}
+            </label>
+            {useNodeFilter && (
+              <>
+                <button onClick={function() { var s = {}; availableNodes.forEach(function(n) { s[n] = true; }); setSelectedNodes(s); }}
+                  style={{ fontSize: 11, padding: "2px 8px", borderRadius: 4, border: "0.5px solid var(--color-border-secondary)", background: "none", cursor: "pointer", color: "var(--color-text-secondary)" }}>全選択</button>
+                <button onClick={function() { var s = {}; availableNodes.forEach(function(n) { s[n] = false; }); setSelectedNodes(s); }}
+                  style={{ fontSize: 11, padding: "2px 8px", borderRadius: 4, border: "0.5px solid var(--color-border-secondary)", background: "none", cursor: "pointer", color: "var(--color-text-secondary)" }}>全解除</button>
+              </>
+            )}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, opacity: useNodeFilter ? 1 : 0.4 }}>
+            {availableNodes.map(function(n) {
+              var checked = selectedNodes[n] !== false;
+              return (
+                <div key={n} onClick={function() { if (useNodeFilter) toggleNode(n); }}
+                  style={{ padding: "4px 10px", borderRadius: 6, fontSize: 12, fontFamily: "var(--font-mono)",
+                    border: "0.5px solid " + (checked && useNodeFilter ? "var(--color-border-info)" : "var(--color-border-tertiary)"),
+                    background: checked && useNodeFilter ? "var(--color-background-info)" : "var(--color-background-primary)",
+                    color: checked && useNodeFilter ? "var(--color-text-info)" : "var(--color-text-secondary)",
+                    cursor: useNodeFilter ? "pointer" : "default", userSelect: "none", transition: "all .15s" }}>
+                  {(checked && useNodeFilter ? "✓ " : "") + n}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 時刻範囲 */}
+      <div style={{ background: "var(--color-background-secondary)", borderRadius: 8, padding: "10px 12px", marginBottom: 10 }}>
+        <label style={{ fontSize: 12, fontWeight: 500, color: "var(--color-text-secondary)", display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+          <input type="checkbox" checked={useTimeRange} onChange={function(e) { setUseTimeRange(e.target.checked); }} />
+          時刻範囲を指定して解析
+        </label>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", opacity: useTimeRange ? 1 : 0.4 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 11, color: "var(--color-text-secondary)", marginBottom: 3 }}>開始時刻</div>
+            <input type="text" value={timeFrom} onChange={function(e) { setTimeFrom(e.target.value); }}
+              disabled={!useTimeRange} placeholder="18:20:00"
+              style={{ width: "100%", boxSizing: "border-box", fontFamily: "var(--font-mono)", fontSize: 12 }} />
+          </div>
+          <div style={{ paddingTop: 16, color: "var(--color-text-secondary)" }}>〜</div>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 11, color: "var(--color-text-secondary)", marginBottom: 3 }}>終了時刻</div>
+            <input type="text" value={timeTo} onChange={function(e) { setTimeTo(e.target.value); }}
+              disabled={!useTimeRange} placeholder="18:22:59"
+              style={{ width: "100%", boxSizing: "border-box", fontFamily: "var(--font-mono)", fontSize: 12 }} />
+          </div>
+        </div>
+      </div>
+
+      {/* キーワードフィルタ */}
+      <div style={{ marginBottom: 10 }}>
+        <label style={{ fontSize: 12, color: "var(--color-text-secondary)", display: "flex", alignItems: "center", gap: 5, marginBottom: 4 }}>
+          <input type="checkbox" checked={useFilter} onChange={function(e) { setUseFilter(e.target.checked); }} />
+          キーワードフィルタ（追加で行を絞り込む）
+        </label>
+        <input type="text" value={filterKw} onChange={function(e) { setFilterKw(e.target.value); }}
+          disabled={!useFilter} placeholder="例: gK_MIX, dhd_fw"
+          style={{ width: "100%", boxSizing: "border-box", opacity: useFilter ? 1 : 0.4 }} />
+      </div>
+
+      {/* ボタン */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+        <button onClick={function() { if (canStart) analyze(); }}
+          style={{ flex: 1, padding: "11px 0", fontWeight: 500, fontSize: 14, borderRadius: 8,
+            background: canStart ? "var(--color-text-primary)" : "var(--color-background-secondary)",
+            color: canStart ? "var(--color-background-primary)" : "var(--color-text-secondary)",
+            border: "none", cursor: canStart ? "pointer" : "not-allowed" }}>
+          {running ? "解析中..." : "⚡ 解析開始"}
+        </button>
+      </div>
+
+      {/* エラー */}
+      {errorMsg && (
+        <div style={{ background: "var(--color-background-danger)", borderRadius: 8, padding: "10px 14px", marginBottom: 10, fontSize: 13, color: "var(--color-text-danger)" }}>
+          {"⚠ " + errorMsg}
+        </div>
+      )}
+
+      {/* ログ */}
+      {log.length > 0 && (
+        <div style={{ background: "var(--color-background-secondary)", borderRadius: 8, padding: "8px 12px", marginBottom: 14, maxHeight: 100, overflowY: "auto" }}>
+          {log.map(function(l, i) {
+            return <div key={i} style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--color-text-secondary)", lineHeight: 1.7 }}>{l}</div>;
+          })}
+          <div ref={logEndRef} />
+        </div>
+      )}
+
+      {/* 結果 */}
+      {result && (
+        <div>
+          <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
+            <Metric val={result.errors.length} label="エラー件数" color={result.errors.length ? "#e24b4a" : undefined} />
+            <Metric val={result.connections.length} label={nodeLabel + "数"} />
+            <Metric val={result.setlogic.length} label="SetLogic変更" />
+            <Metric val={Object.keys(result.codeMap).length} label="エラーコード種類" color={Object.keys(result.codeMap).length ? "#ef9f27" : undefined} />
+          </div>
+
+          <div style={{ display: "flex", borderBottom: "0.5px solid var(--color-border-tertiary)", marginBottom: 12 }}>
+            {TABS.map(function(item) {
+              var k = item[0], l = item[1];
+              return (
+                <button key={k} onClick={function() { setTab(k); }}
+                  style={{ fontSize: 13, padding: "6px 14px", border: "none", background: "none", cursor: "pointer",
+                    color: tab === k ? "var(--color-text-primary)" : "var(--color-text-secondary)",
+                    fontWeight: tab === k ? 500 : 400,
+                    borderBottom: tab === k ? "2px solid var(--color-text-primary)" : "2px solid transparent" }}>
+                  {l}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* エラータブ */}
+          {tab === "errors" && (
+            <div>
+              {Object.keys(result.codeMap).length > 0 && (
+                <div style={{ marginBottom: 16 }}>
+                  <div style={{ fontSize: 12, fontWeight: 500, color: "var(--color-text-secondary)", marginBottom: 8 }}>検出されたエラーコード</div>
+                  {Object.keys(result.codeMap).map(function(c) {
+                    return <CodeCard key={c} code={c} info={ERROR_CODES[c]} data={result.codeMap[c]} />;
+                  })}
+                </div>
+              )}
+              {result.errors.length === 0
+                ? <div style={{ fontSize: 13, color: "var(--color-text-secondary)", marginTop: 8 }}>エラーはありませんでした</div>
+                : result.errors.map(function(e, i) {
+                  return (
+                    <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "8px 0", borderBottom: "0.5px solid var(--color-border-tertiary)" }}>
+                      <Badge label={e.severity || "ERR"} color={SEV_COLOR[e.severity] || "#e24b4a"} bg={SEV_BG[e.severity] || "#fcebeb"} />
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 500 }}>{e.message}</div>
+                        <div style={{ fontSize: 12, color: "var(--color-text-secondary)", marginTop: 2 }}>
+                          {e.time + " — " + (isSyslog ? (e.host || "") + (e.ip ? " (" + e.ip + ")" : "") : (e.node || ""))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              }
+            </div>
+          )}
+
+          {/* 接続/ホストタブ */}
+          {tab === "connections" && (
+            <div>
+              {result.connections.length === 0
+                ? <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>{nodeLabel + "情報なし"}</div>
+                : result.connections.map(function(c, i) {
+                  var name = c.host || c.node || "";
+                  var ip = c.ip || "";
+                  return (
+                    <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 0", borderBottom: "0.5px solid var(--color-border-tertiary)" }}>
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 500, fontFamily: "var(--font-mono)" }}>{name}</div>
+                        {ip && ip !== name && <div style={{ fontSize: 12, color: "var(--color-text-secondary)", marginTop: 2 }}>{ip}</div>}
+                      </div>
+                      <Badge label={c.status}
+                        color={c.status === "ONLINE" ? "#0f6e56" : c.status === "OFFLINE" ? "#e24b4a" : "#5f5e5a"}
+                        bg={c.status === "ONLINE" ? "#e1f5ee" : c.status === "OFFLINE" ? "#fcebeb" : "#f1efe8"} />
+                    </div>
+                  );
+                })
+              }
+            </div>
+          )}
+
+          {/* SetLogicタブ */}
+          {tab === "setlogic" && (
+            <div style={{ maxHeight: 320, overflowY: "auto" }}>
+              {result.setlogic.length === 0
+                ? <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>変更なし</div>
+                : result.setlogic.map(function(s, i) {
+                  return (
+                    <div key={i} style={{ display: "flex", gap: 12, alignItems: "center", fontSize: 12, padding: "5px 0", borderBottom: "0.5px solid var(--color-border-tertiary)" }}>
+                      <span style={{ fontFamily: "var(--font-mono)", color: "var(--color-text-secondary)", minWidth: 80 }}>{s.time}</span>
+                      {isSyslog && s.host && <span style={{ fontFamily: "var(--font-mono)", color: "var(--color-text-secondary)", minWidth: 80 }}>{s.host}</span>}
+                      <span style={{ flex: 1 }}>{s.channel}</span>
+                      <Badge label={"→ " + s.value}
+                        color={s.value === "1" ? "#0f6e56" : "#5f5e5a"}
+                        bg={s.value === "1" ? "#e1f5ee" : "#f1efe8"} />
+                    </div>
+                  );
+                })
+              }
+            </div>
+          )}
+
+          {/* サマリータブ */}
+          {tab === "summary" && (
+            <div>
+              {Object.keys(result.codeMap).length > 0 && (
+                <div style={{ marginBottom: 16, padding: "10px 12px", background: "var(--color-background-warning)", borderRadius: 8 }}>
+                  <div style={{ fontSize: 12, fontWeight: 500, color: "var(--color-text-warning)", marginBottom: 8 }}>検出されたエラーコード</div>
+                  {Object.keys(result.codeMap).map(function(c) {
+                    var info = ERROR_CODES[c];
+                    var d = result.codeMap[c];
+                    return (
+                      <div key={c} style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 13, fontWeight: 500 }}>{"Code " + c + " — " + info.name + "（" + d.count + " 件）"}</div>
+                        <div style={{ fontSize: 12, color: "var(--color-text-secondary)", marginTop: 2 }}>{info.desc}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {summaryLoading
+                ? <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>Claude がサマリーを生成中...</div>
+                : summary
+                  ? <div style={{ fontSize: 13, lineHeight: 1.8, whiteSpace: "pre-wrap" }}>{summary}</div>
+                  : <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>サマリーなし</div>
+              }
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
